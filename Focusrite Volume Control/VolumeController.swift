@@ -92,6 +92,8 @@ class VolumeController: ObservableObject {
     // MARK: - Private Properties
 
     private var backend: VolumeBackend
+    var mixerTarget: FC2MixerTarget? { backend.mixerTarget }
+    private var mixerActions: [FC2MixerAction] = []
     private var cancellables = Set<AnyCancellable>()
 
     // Pre-mute volume for restore
@@ -130,7 +132,7 @@ class VolumeController: ObservableObject {
         // Don't overwrite optimistic volume while rapid changes are pending
         if pendingVolume == nil {
             if playbackVolume != state.playbackVolume { playbackVolume = state.playbackVolume }
-            let isMuted = state.playbackVolume <= minVolume
+            let isMuted = mixerTarget == nil ? state.playbackVolume <= minVolume : state.playbackMuted
             if playbackMuted != isMuted { playbackMuted = isMuted }
         }
         if input1Volume != state.input1Volume { input1Volume = state.input1Volume }
@@ -145,8 +147,11 @@ class VolumeController: ObservableObject {
     // MARK: - Connection
 
     func connect() {
+        let active = backend
         Task {
-            let result = await backend.connect()
+            guard backend === active else { return }
+            let result = await active.connect()
+            guard backend === active else { return }
             if case .error(let msg) = result {
                 await MainActor.run {
                     self.statusMessage = msg
@@ -163,6 +168,8 @@ class VolumeController: ObservableObject {
     }
 
     func disconnect() {
+        isConnected = false
+        mixerActions.removeAll()
         volumeWriteTask?.cancel()
         volumeWriteTask = nil
         pendingVolume = nil
@@ -175,6 +182,15 @@ class VolumeController: ObservableObject {
         Task {
             _ = await backend.refresh()
         }
+    }
+
+    /// A different default device must never inherit a pending write or an AX cache.
+    func selectOutput(_ output: AudioOutput) {
+        disconnect()
+        cancellables.removeAll()
+        backend = AccessibilityBackend(output: output)
+        setupBindings()
+        if output.isFocusrite { connect() }
     }
 
     /// Restart the current backend connection
@@ -217,6 +233,12 @@ class VolumeController: ObservableObject {
         let rounded = round(newVolume)
         let clamped = max(minVolume, min(maxVolume, rounded))
 
+        if mixerTarget != nil {
+            guard newVolume.isFinite else { return }
+            enqueueMixer(.level(clamped))
+            return
+        }
+
         // Optimistic update so rapid key presses accumulate correctly
         playbackVolume = clamped
         playbackMuted = clamped <= minVolume
@@ -230,6 +252,7 @@ class VolumeController: ObservableObject {
             while let target = self.pendingVolume, !Task.isCancelled {
                 let result = await self.backend.setPlaybackVolume(
                     target, ensureDirectMonitor: self.ensureDirectMonitorOn)
+                guard !Task.isCancelled else { return }
                 if case .error(let msg) = result {
                     print("Failed to set playback volume: \(msg)")
                 }
@@ -239,6 +262,27 @@ class VolumeController: ObservableObject {
             }
             self.volumeWriteTask = nil
             await self.minimizeFC2IfNeeded()
+        }
+    }
+
+    /// Resolve relative key presses against FC2's live fader on the serial AX queue.
+    private func enqueueMixer(_ action: FC2MixerAction) {
+        guard isConnected else { return }
+        mixerActions.append(action)
+        guard volumeWriteTask == nil else { return }
+        volumeWriteTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            while !self.mixerActions.isEmpty {
+                let result = await self.backend.performMixer(self.mixerActions.removeFirst())
+                guard !Task.isCancelled else { return }
+                if case .error(let message) = result {
+                    self.mixerActions.removeAll()
+                    self.statusMessage = message
+                    self.isConnected = false
+                    break
+                }
+            }
+            self.volumeWriteTask = nil
         }
     }
 
@@ -257,51 +301,29 @@ class VolumeController: ObservableObject {
     }
 
     func playbackVolumeUp() {
-        if playbackMuted {
-            // Unmute and restore previous volume
+        if mixerTarget != nil {
+            enqueueMixer(.step(stepSize, maximum: maxVolume))
+        } else if playbackMuted {
             unmute()
-            return
+        } else {
+            setPlaybackVolume(PlaybackCurve.step(from: playbackVolume, by: stepSize, maximum: maxVolume))
         }
-        // Step in percentage, ensure at least 1 dB change
-        let currentDb = round(playbackVolume)
-        let currentPercent = dbToPercent(currentDb)
-        let newPercent = min(100, currentPercent + stepSize)
-        var newDb = round(percentToDb(newPercent))
-
-        // If rounding resulted in same dB, force at least 1 dB change
-        if newDb <= currentDb && currentDb < maxVolume {
-            newDb = currentDb + 1
-        }
-        if newDb > maxVolume { newDb = maxVolume }
-        setPlaybackVolume(newDb)
     }
 
     func playbackVolumeDown() {
-        if playbackMuted {
+        if mixerTarget != nil {
+            enqueueMixer(.step(-stepSize, maximum: maxVolume))
             return
         }
-        // Step in percentage, ensure at least 1 dB change
-        let currentDb = round(playbackVolume)
-        let currentPercent = dbToPercent(currentDb)
-        let newPercent = max(0, currentPercent - stepSize)
-        var newDb = round(percentToDb(newPercent))
-
-        // If rounding resulted in same dB, force at least 1 dB change
-        if newDb >= currentDb && currentDb > minVolume {
-            newDb = currentDb - 1
-        }
-        if newDb < minVolume { newDb = minVolume }
-
-        if newDb <= minVolume {
-            mute()
-        } else {
-            setPlaybackVolume(newDb)
-        }
+        guard !playbackMuted else { return }
+        let next = PlaybackCurve.step(from: playbackVolume, by: -stepSize, maximum: maxVolume)
+        if next <= minVolume { mute() } else { setPlaybackVolume(next) }
     }
 
     // MARK: - Mute Control (volume-based: min volume = muted)
 
     func toggleMute() {
+        if mixerTarget != nil { enqueueMixer(.toggleMute); return }
         if playbackMuted {
             unmute()
         } else {
@@ -310,6 +332,7 @@ class VolumeController: ObservableObject {
     }
 
     func mute() {
+        if mixerTarget != nil { enqueueMixer(.mute(true)); return }
         // Save current volume before muting (only if not already at min)
         if playbackVolume > minVolume {
             preMuteVolume = playbackVolume
@@ -321,6 +344,7 @@ class VolumeController: ObservableObject {
     }
 
     func unmute() {
+        if mixerTarget != nil { enqueueMixer(.mute(false)); return }
         // Restore previous volume
         // playbackMuted will be derived from volume in updateFromBackendState
         setPlaybackVolume(preMuteVolume)
@@ -363,6 +387,7 @@ class VolumeController: ObservableObject {
     // MARK: - Direct Monitor Control
 
     func toggleDirectMonitor() {
+        guard mixerTarget == nil else { return }
         Task {
             _ = await backend.setDirectMonitorEnabled(!directMonitorEnabled)
             await minimizeFC2IfNeeded()
@@ -370,6 +395,7 @@ class VolumeController: ObservableObject {
     }
 
     func enableDirectMonitor() {
+        guard mixerTarget == nil else { return }
         Task {
             _ = await backend.setDirectMonitorEnabled(true)
             await minimizeFC2IfNeeded()
@@ -377,6 +403,7 @@ class VolumeController: ObservableObject {
     }
 
     func disableDirectMonitor() {
+        guard mixerTarget == nil else { return }
         Task {
             _ = await backend.setDirectMonitorEnabled(false)
             await minimizeFC2IfNeeded()
@@ -388,26 +415,8 @@ class VolumeController: ObservableObject {
     // Uses power curve where 50% of travel = -16 dB
     // Exponent ~0.197 satisfies: 127 * 0.5^0.197 - 127 = -16
 
-    private let curveExponent: Double = 0.197  // Calculated for 50% = -16 dB with 127 range
-
-    /// Convert dB to percentage (0-100) - perceptual curve
-    func dbToPercent(_ db: Double) -> Double {
-        // Inverse: percent = 100 * ((dB + 127) / 127)^(1/exponent)
-        guard db < 0 else { return 100 }
-        guard db > -127 else { return 0 }
-        let normalized = (db + 127) / 127  // 0 to 1
-        return max(0, min(100, 100 * pow(normalized, 1 / curveExponent)))
-    }
-
-    /// Convert percentage (0-100) to dB - perceptual curve
-    func percentToDb(_ percent: Double) -> Double {
-        // dB = 127 * (percent/100)^exponent - 127
-        // At 50%: 127 * 0.5^0.197 - 127 ≈ -16 dB
-        guard percent > 0 else { return -127 }
-        guard percent < 100 else { return 0 }
-        let p = percent / 100
-        return max(-127, min(0, 127 * pow(p, curveExponent) - 127))
-    }
+    func dbToPercent(_ db: Double) -> Double { PlaybackCurve.dbToPercent(db) }
+    func percentToDb(_ percent: Double) -> Double { PlaybackCurve.percentToDb(percent) }
 
     /// Get playback volume as percentage
     var playbackPercent: Double {
@@ -441,5 +450,35 @@ class VolumeController: ObservableObject {
     func volumeDown() {
         playVolumeFeedback()
         playbackVolumeDown()
+    }
+}
+
+nonisolated enum PlaybackCurve {
+    private static let curveExponent: Double = 0.197  // Calculated for 50% = -16 dB with 127 range
+
+    /// Convert dB to percentage (0-100) - perceptual curve
+    static func dbToPercent(_ db: Double) -> Double {
+        // Inverse: percent = 100 * ((dB + 127) / 127)^(1/exponent)
+        guard db < 0 else { return 100 }
+        guard db > -127 else { return 0 }
+        let normalized = (db + 127) / 127  // 0 to 1
+        return max(0, min(100, 100 * pow(normalized, 1 / curveExponent)))
+    }
+
+    /// Convert percentage (0-100) to dB - perceptual curve
+    static func percentToDb(_ percent: Double) -> Double {
+        // dB = 127 * (percent/100)^exponent - 127
+        // At 50%: 127 * 0.5^0.197 - 127 ≈ -16 dB
+        guard percent > 0 else { return -127 }
+        guard percent < 100 else { return 0 }
+        let p = percent / 100
+        return max(-127, min(0, 127 * pow(p, curveExponent) - 127))
+    }
+
+    static func step(from volume: Double, by percentage: Double, maximum: Double) -> Double {
+        let db = volume.rounded()
+        let next = percentToDb(dbToPercent(db) + percentage).rounded()
+        let adjusted = percentage > 0 ? max(db + 1, next) : min(db - 1, next)
+        return max(-127, min(maximum, adjusted))
     }
 }

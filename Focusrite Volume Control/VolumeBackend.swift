@@ -30,6 +30,9 @@ struct VolumeState {
 
 /// Protocol for volume control backends
 protocol VolumeBackend: AnyObject {
+    var mixerTarget: FC2MixerTarget? { get }
+    func performMixer(_ action: FC2MixerAction) async -> VolumeResult
+
     /// Publisher for state changes
     var statePublisher: AnyPublisher<VolumeState, Never> { get }
 
@@ -78,6 +81,9 @@ protocol VolumeBackend: AnyObject {
 }
 
 extension VolumeBackend {
+    var mixerTarget: FC2MixerTarget? { nil }
+    func performMixer(_ action: FC2MixerAction) async -> VolumeResult { .error("No mixer target") }
+
     func setPlaybackVolume(_ db: Double, ensureDirectMonitor: Bool) async -> VolumeResult {
         if ensureDirectMonitor && !state.directMonitorEnabled {
             _ = await setDirectMonitorEnabled(true)

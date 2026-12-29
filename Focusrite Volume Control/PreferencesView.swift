@@ -43,8 +43,9 @@ struct PreferencesView: View {
                         // Ensure Direct Monitor On toggle with subtitle
                         VStack(alignment: .leading, spacing: 2) {
                             Toggle("Ensure Direct Monitor On", isOn: $volumeController.ensureDirectMonitorOn)
+                                .disabled(volumeController.mixerTarget != nil)
 
-                            Text("The app will NOT work with this disabled")
+                            Text(volumeController.mixerTarget == nil ? "Required for the Direct tab" : "Unused with the 18i20 mixer")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .padding(.leading, 20)
@@ -80,7 +81,7 @@ struct PreferencesView: View {
                 Divider()
 
             // Keyboard Shortcuts Section
-            ShortcutsSectionView(shortcutManager: shortcutManager)
+            ShortcutsSectionView(supportsDirectMonitor: volumeController.mixerTarget == nil, shortcutManager: shortcutManager)
 
             Divider()
 

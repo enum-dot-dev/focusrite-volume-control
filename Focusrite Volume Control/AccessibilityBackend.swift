@@ -45,12 +45,19 @@ class AccessibilityBackend: VolumeBackend {
 
     // MARK: - Initialization
 
-    init() {}
+    let mixerTarget: FC2MixerTarget?
+
+    private let output: AudioOutput?
+
+    init(output: AudioOutput? = nil) {
+        self.output = output
+        self.mixerTarget = output?.isScarlett18i20 == true ? .scarlett18i20 : nil
+    }
 
     // MARK: - Connection
 
     func connect() async -> VolumeResult {
-        // Ensure FC2 is running and Direct tab is active (retry for startup timing)
+        // Ensure FC2 is running and ready (retry for startup timing)
         var lastError = "Unknown error"
         for attempt in 1...3 {
             do {
@@ -75,6 +82,7 @@ class AccessibilityBackend: VolumeBackend {
     }
 
     func refresh() async -> VolumeResult {
+        if mixerTarget != nil { return await performMixer(.read) }
         do {
             let writeVersion = playbackWriteVersion
             try await ensureReady()
@@ -105,7 +113,10 @@ class AccessibilityBackend: VolumeBackend {
     // MARK: - Playback Volume
 
     func getPlaybackVolume() async -> Result<Double, Error> {
-        await read { try $0.level(of: .playback) }
+        if let mixerTarget, let output {
+            return await read { try $0.mixer(mixerTarget, .read, output: output).volume }
+        }
+        return await read { try $0.level(of: .playback) }
     }
 
     func setPlaybackVolume(_ db: Double) async -> VolumeResult {
@@ -115,6 +126,7 @@ class AccessibilityBackend: VolumeBackend {
     /// Checks Direct Monitor at write time, so a change made in FC2 can't leave
     /// the keyboard writing to a slider that is no longer audible
     func setPlaybackVolume(_ db: Double, ensureDirectMonitor: Bool) async -> VolumeResult {
+        if mixerTarget != nil { return await performMixer(.level(db)) }
         playbackWriteVersion += 1
         do {
             try await ensureReady()
@@ -133,41 +145,73 @@ class AccessibilityBackend: VolumeBackend {
     }
 
     func setPlaybackMuted(_ muted: Bool) async -> VolumeResult {
-        await write { try $0.setMuted(muted, of: .playback) } apply: { $0.playbackMuted = muted }
+        if mixerTarget != nil { return await performMixer(.mute(muted)) }
+        return await write { try $0.setMuted(muted, of: .playback) } apply: { $0.playbackMuted = muted }
+    }
+
+    func performMixer(_ action: FC2MixerAction) async -> VolumeResult {
+        guard let mixerTarget, let output else { return .error("No mixer target") }
+        do {
+            try await ensureReady()
+            try Task.checkCancellation()
+            let result = try await perform { try $0.mixer(mixerTarget, action, output: output) }
+            _state.playbackVolume = result.volume
+            _state.playbackMuted = result.muted
+            _state.isConnected = true
+            _state.statusMessage = "\(mixerTarget.mix) · \(mixerTarget.strip)"
+            stateSubject.send(_state)
+            return .success
+        } catch {
+            // Mixer failures contain fixed control names and error codes only.
+            if let failure = error as? VolumeBackendError {
+                logger.error("FC2 mixer connection failed: \(failure.localizedDescription, privacy: .public)")
+            }
+            _state.isConnected = false
+            _state.statusMessage = error.localizedDescription
+            stateSubject.send(_state)
+            return .error(error.localizedDescription)
+        }
     }
 
     // MARK: - Input 1
 
     func getInput1Volume() async -> Result<Double, Error> {
-        await read { try $0.level(of: .input1) }
+        guard mixerTarget == nil else { return .failure(VolumeBackendError.notConnected) }
+        return await read { try $0.level(of: .input1) }
     }
 
     func setInput1Volume(_ db: Double) async -> VolumeResult {
-        await write { _ = try $0.setLevel(db, of: .input1) } apply: { $0.input1Volume = db }
+        guard mixerTarget == nil else { return .error("Unavailable in Mixer") }
+        return await write { _ = try $0.setLevel(db, of: .input1) } apply: { $0.input1Volume = db }
     }
 
     func setInput1Muted(_ muted: Bool) async -> VolumeResult {
-        await write { try $0.setMuted(muted, of: .input1) } apply: { $0.input1Muted = muted }
+        guard mixerTarget == nil else { return .error("Unavailable in Mixer") }
+        return await write { try $0.setMuted(muted, of: .input1) } apply: { $0.input1Muted = muted }
     }
 
     // MARK: - Input 2
 
     func getInput2Volume() async -> Result<Double, Error> {
-        await read { try $0.level(of: .input2) }
+        guard mixerTarget == nil else { return .failure(VolumeBackendError.notConnected) }
+        return await read { try $0.level(of: .input2) }
     }
 
     func setInput2Volume(_ db: Double) async -> VolumeResult {
-        await write { _ = try $0.setLevel(db, of: .input2) } apply: { $0.input2Volume = db }
+        guard mixerTarget == nil else { return .error("Unavailable in Mixer") }
+        return await write { _ = try $0.setLevel(db, of: .input2) } apply: { $0.input2Volume = db }
     }
 
     func setInput2Muted(_ muted: Bool) async -> VolumeResult {
-        await write { try $0.setMuted(muted, of: .input2) } apply: { $0.input2Muted = muted }
+        guard mixerTarget == nil else { return .error("Unavailable in Mixer") }
+        return await write { try $0.setMuted(muted, of: .input2) } apply: { $0.input2Muted = muted }
     }
 
     // MARK: - Direct Monitor
 
     func setDirectMonitorEnabled(_ enabled: Bool) async -> VolumeResult {
-        await write { try $0.setDirectMonitor(enabled) } apply: { $0.directMonitorEnabled = enabled }
+        guard mixerTarget == nil else { return .error("Unavailable in Mixer") }
+        return await write { try $0.setDirectMonitor(enabled) } apply: { $0.directMonitorEnabled = enabled }
     }
 
     // MARK: - FC2 Window Control
@@ -195,6 +239,7 @@ class AccessibilityBackend: VolumeBackend {
 
     /// Launch FC2 if needed, reopen its window if it was closed, and switch to the Direct tab
     private func ensureFC2Ready() async throws {
+        if let output, !output.isFocusrite { throw VolumeBackendError.notConnected }
         guard AXIsProcessTrusted() else { throw VolumeBackendError.accessibilityNotGranted }
 
         if !FC2Accessibility.isRunning {
@@ -228,6 +273,8 @@ class AccessibilityBackend: VolumeBackend {
             if !foundWindow { throw VolumeBackendError.fc2WindowNotFound }
         }
 
+        // Leave FC2 on the user's mix. A different selection must never be edited.
+        if mixerTarget != nil { return }
         if try await perform({ $0.isOnDirectTab() }) {
             return
         }
@@ -269,6 +316,7 @@ class AccessibilityBackend: VolumeBackend {
         case .notRunning: return .fc2NotRunning
         case .windowNotFound: return .fc2WindowNotFound
         case .elementNotFound(let name): return .sliderNotFound(name)
+        case .mixer(let detail): return .accessibilityError(detail)
         case .unexpectedValue(let detail): return .accessibilityError("Unexpected value: \(detail)")
         case .ax(let code): return .accessibilityError("AXError \(code)")
         }
@@ -304,6 +352,7 @@ nonisolated enum FC2AccessibilityError: Error {
     case notRunning
     case windowNotFound
     case elementNotFound(String)
+    case mixer(String)
     case unexpectedValue(String)
     case ax(Int32)
 }
@@ -379,6 +428,16 @@ nonisolated final class FC2Accessibility {
         try check(AXUIElementPerformAction(direct, kAXPressAction as CFString))
         // The Direct tab builds new elements; look them up fresh
         cache = cache.filter { $0.key == "window" }
+    }
+
+    func mixer(_ target: FC2MixerTarget, _ action: FC2MixerAction, output: AudioOutput) throws -> FC2ChannelReading {
+        // FC2 may reuse controls after the selected mix changes. Never cache a mixer strip.
+        let root = FC2MixerAXElement(element: try window())
+        return try target.perform(action, in: root) {
+            guard AudioDeviceMonitor.isOnlyFocusriteOutput(output) else {
+                throw FC2AccessibilityError.unexpectedValue("Use the 18i20 as the only Focusrite and default output.")
+            }
+        }
     }
 
     func readSnapshot() throws -> FC2Snapshot {

@@ -54,6 +54,10 @@ class VolumeHUDPanel {
 
     private var panel: VolumeHUDWindow?
     private let viewModel = VolumeHUDViewModel()
+    var deviceName: String {
+        get { viewModel.deviceName }
+        set { viewModel.deviceName = newValue }
+    }
     private var dismissTimer: Timer?
     private var fadeOutWorkItem: DispatchWorkItem?
 

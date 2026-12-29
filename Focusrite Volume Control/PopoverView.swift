@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AppKit
 
 struct PopoverView: View {
     @ObservedObject var volumeController: VolumeController
@@ -53,7 +54,7 @@ struct HeaderView: View {
                 Text("Volume Control")
                     .font(.headline)
 
-                Text(volumeController.statusMessage)
+                Text(volumeController.isConnected ? volumeController.statusMessage : "Not connected")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -209,24 +210,32 @@ struct NotConnectedView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.largeTitle)
-                .foregroundColor(.yellow)
+            // A failure can arrive while the popover still has its initial height.
+            // Keep the complete message available even when the viewport is small.
+            ScrollView(.vertical) {
+                Text(verbatim: volumeController.statusMessage)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(volumeController.statusMessage)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealHeight: 116, maxHeight: 140)
 
-            Text("Not Connected")
-                .font(.headline)
-
-            Text(volumeController.statusMessage)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("Connect") {
-                volumeController.connect()
+            HStack {
+                Button("Copy Details") {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(volumeController.statusMessage, forType: .string)
+                }
+                Spacer()
+                Button("Reconnect") {
+                    volumeController.connect()
+                }
             }
             .buttonStyle(.bordered)
         }
-        .padding()
     }
 }
 

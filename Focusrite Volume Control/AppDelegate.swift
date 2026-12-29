@@ -84,23 +84,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Auto-connect/disconnect when the default output device changes
-        audioDeviceMonitor.$isFocusriteDefaultOutput
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] isActive in
-                guard let self else { return }
-                self.isFocusriteActive = isActive
-                if isActive {
-                    print("🎧 Focusrite is default output — intercepting media keys")
-                    self.volumeController.connect()
-                } else {
-                    print("🔇 Focusrite is not default output — passing media keys through to system")
-                    self.volumeController.disconnect()
-                }
-            }
-            .store(in: &cancellables)
-
         // Gate media key tap + connection on permissions
         showOnboardingIfNeeded()
     }
@@ -134,8 +117,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func proceedAfterOnboarding() {
         setupMediaKeyTap()
         setupHotkeyManager()
-        // Connection is handled by the audioDeviceMonitor subscription —
-        // it auto-connects when a Focusrite device becomes the default output.
+        audioDeviceMonitor.$output
+            .removeDuplicates()
+            .sink { [weak self] output in self?.selectOutput(output) }
+            .store(in: &cancellables)
+    }
+
+    private func selectOutput(_ output: AudioOutput) {
+        volumeController.selectOutput(output)
+        isFocusriteActive = output.isFocusrite
+        VolumeHUDPanel.shared.deviceName = volumeController.mixerTarget.map { "Scarlett 18i20 · \($0.mix)" } ?? output.name
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -189,7 +180,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Create popover
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 300, height: 180)
         popover.behavior = .transient
         popover.animates = true
 
@@ -197,7 +187,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let contentView = PopoverView(volumeController: volumeController) { [weak self] in
             self?.showPreferences()
         }
-        popover.contentViewController = NSHostingController(rootView: contentView)
+        let host = NSHostingController(rootView: contentView)
+        host.sizingOptions.insert(.preferredContentSize)
+        popover.contentViewController = host
     }
 
     /// Sparkle shows an error at launch if SUPublicEDKey is invalid, so only start it with a real key
@@ -286,7 +278,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Volume Control"
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        alert.informativeText = "Control your Focusrite Scarlett Solo volume with system media keys.\n\nVersion \(version) (\(build))\n\n\u{00A9} 2026"
+        alert.informativeText = "Control your Focusrite Scarlett volume with system media keys.\n\nVersion \(version) (\(build))\n\n\u{00A9} 2026"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
 
@@ -366,11 +358,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func reconnect() {
+        let previous = audioDeviceMonitor.output
         audioDeviceMonitor.refresh()
-        volumeController.disconnect()
-        if isFocusriteActive {
-            volumeController.connect()
-        }
+        if previous == audioDeviceMonitor.output { selectOutput(previous) }
     }
 
     @objc private func quitApp() {
@@ -468,6 +458,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let keyFlags = data1 & 0x0000FFFF
         let keyState = (keyFlags & 0xFF00) >> 8
         let keyDown = keyState == 0x0A
+
+        guard [NX_KEYTYPE_SOUND_UP, NX_KEYTYPE_SOUND_DOWN, NX_KEYTYPE_MUTE].contains(keyCode),
+              volumeController.mixerTarget == nil || volumeController.isConnected else {
+            return Unmanaged.passRetained(event)
+        }
 
         // Only handle key down
         guard keyDown else {
