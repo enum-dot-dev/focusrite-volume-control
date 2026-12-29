@@ -12,6 +12,7 @@ import Combine
 // MARK: - View Model
 
 class VolumeHUDViewModel: ObservableObject {
+    @Published var deviceName = "Scarlett"
     @Published var volumeDb: Double = -20
     @Published var isMuted: Bool = false
     @Published var allowGain: Bool = false
@@ -55,7 +56,7 @@ struct VolumeHUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Device name
-            Text("Scarlett Solo 4th Gen")
+            Text(viewModel.deviceName)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
 

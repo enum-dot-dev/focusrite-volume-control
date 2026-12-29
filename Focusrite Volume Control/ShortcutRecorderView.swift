@@ -213,6 +213,7 @@ class ShortcutRecorderNSView: NSView {
 // MARK: - Shortcuts Section View
 
 struct ShortcutsSectionView: View {
+    var supportsDirectMonitor = true
     @ObservedObject var shortcutManager: ShortcutManager
 
     var body: some View {
@@ -225,7 +226,7 @@ struct ShortcutsSectionView: View {
                 .foregroundColor(.secondary)
 
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(ShortcutAction.allCases) { action in
+                ForEach(ShortcutAction.allCases.filter { supportsDirectMonitor || $0 != .directMonitor }) { action in
                     ShortcutRecorderView(action: action, shortcutManager: shortcutManager)
                 }
             }
